@@ -522,6 +522,25 @@ public:
         b.pairs.push_back({first, {{-forceOnFirst[0], -forceOnFirst[1], -forceOnFirst[2]}}});
     }
 
+    bool centroidInBox(const Motif& motif, const Point& low, const Point& high) const
+    {
+        Point sum = {};
+        const int n = memberCount(motif.kind);
+        for (int i = 0; i < n; ++i)
+        {
+            const auto grain = grains_.find(motif.ids[i]);
+            if (grain == grains_.end()) return false;
+            for (int d = 0; d < 3; ++d) sum[d] += grain->second.position[d];
+        }
+        for (int d = 0; d < 3; ++d)
+        {
+            const double coordinate = sum[d]/n;
+            if (!(coordinate >= low[d] - 1e-12 && coordinate <= high[d] + 1e-12))
+                return false;
+        }
+        return true;
+    }
+
     double compression(const Motif& motif) const
     {
         const int count = memberCount(motif.kind);
@@ -555,12 +574,172 @@ public:
     }
 };
 
+// Every positive DEM interval contributes all pore motifs present at its start.
+// The two extra bins on each axis represent missing data and the upper tail.
+class PoreRisk
+{
+    struct Cell
+    {
+        std::uint64_t steps = 0, breakups = 0, exits = 0;
+        double seconds = 0;
+    };
+
+    std::vector<double> cm_, age_, bounds_;
+    std::vector<Cell> cells_;
+
+    static void checkEdges(const std::vector<double>& values, bool ages)
+    {
+        for (std::size_t i = 0; i < values.size(); ++i)
+            if (!std::isfinite(values[i]) || (i && values[i] <= values[i-1])
+                || (ages && values[i] <= 0))
+                throw std::runtime_error("Invalid TCC pore risk bin edges");
+    }
+
+    static void writeNumbers(std::ostream& out, const std::vector<double>& v)
+    {
+        for (double a : v) out << a << ' ';
+        out << '\n';
+    }
+
+    static void matchNumbers(std::istream& in, const std::vector<double>& expected)
+    {
+        for (double value : expected)
+        {
+            double actual;
+            if (!(in >> actual) || actual != value)
+                throw std::runtime_error("TCC pore risk config differs from its checkpoint");
+        }
+    }
+
+    static void writeLimits(std::ostream& out, const std::vector<double>& edges, int bin, bool age)
+    {
+        out << bin << ',';
+        if (bin > 0) out << edges[bin-1];
+        else if (age && bin == 0) out << 0;
+        out << ',';
+        if (bin >= 0 && static_cast<std::size_t>(bin) < edges.size()) out << edges[bin];
+    }
+
+public:
+    PoreRisk() { configure({0,0.01,0.1,1},{0.001,0.01,0.1,1},{}); }
+
+    void configure(const std::vector<double>& cm, const std::vector<double>& age,
+                   const std::vector<double>& bounds)
+    {
+        checkEdges(cm, false);
+        checkEdges(age, true);
+        if (!bounds.empty() && bounds.size() != 6) throw std::runtime_error("Invalid TCC pore risk box");
+        for (std::size_t i = 0; i < bounds.size(); i += 2)
+            if (!std::isfinite(bounds[i]) || !std::isfinite(bounds[i+1]) || bounds[i] > bounds[i+1])
+                throw std::runtime_error("Invalid TCC pore risk box bounds");
+        const std::size_t maxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        if ((age.size()+2) > maxInt/KIND_COUNT/(cm.size()+2))
+            throw std::runtime_error("Too many TCC pore risk bins");
+        cm_ = cm; age_ = age; bounds_ = bounds;
+        cells_.assign(KIND_COUNT*(age_.size()+2)*(cm_.size()+2), Cell());
+    }
+
+    PoreRisk emptyCopy() const
+    {
+        PoreRisk fresh;
+        fresh.configure(cm_,age_,bounds_);
+        return fresh;
+    }
+
+    int cell(Kind kind, bool knownAge, double age, bool hasCm, double cm) const
+    {
+        const int a = knownAge ? 1 + int(std::upper_bound(age_.begin(),age_.end(),age)-age_.begin()) : 0;
+        const int c = hasCm ? 1 + int(std::upper_bound(cm_.begin(),cm_.end(),cm)-cm_.begin()) : 0;
+        return int((kind*(age_.size()+2)+a)*(cm_.size()+2)+c);
+    }
+
+    void expose(int i, double seconds)
+    {
+        Cell& cell = cells_[i];
+        ++cell.steps;
+        cell.seconds += seconds;
+    }
+
+    void terminate(int i, bool exit)
+    {
+        Cell& cell = cells_[i];
+        if (exit) ++cell.exits;
+        else ++cell.breakups;
+    }
+
+    bool validPriorCell(int i, Kind k) const
+    {
+        if (i == -1) return true;
+        const std::size_t stride = (age_.size()+2)*(cm_.size()+2);
+        return i >= 0 && std::size_t(i)/stride == std::size_t(k);
+    }
+
+    void csv(std::ostream& out) const
+    {
+        out << std::setprecision(17)
+            << "motif,age_bin,age_lower_s,age_upper_s,CM_bin,CM_lower_mN_per_grain,"
+            << "CM_upper_mN_per_grain,at_risk_steps,at_risk_s,breakups,exits,breakup_rate_per_s\n";
+        for (std::size_t i = 0; i < cells_.size(); ++i)
+        {
+            const Cell& cell = cells_[i];
+            if (!cell.steps) continue;
+            const std::size_t r = i/(cm_.size()+2);
+            out << name(static_cast<Kind>(r/(age_.size()+2))) << ',';
+            writeLimits(out,age_,int(r%(age_.size()+2))-1,true);
+            out << ',';
+            writeLimits(out,cm_,int(i%(cm_.size()+2))-1,false);
+            out << ',' << cell.steps << ',' << cell.seconds << ',' << cell.breakups
+                << ',' << cell.exits << ',';
+            if (cell.seconds > 0) out << cell.breakups/cell.seconds;
+            out << '\n';
+        }
+    }
+
+    void save(std::ostream& out, bool enabled) const
+    {
+        std::size_t n = 0;
+        for (const auto& cell : cells_) if (cell.steps) ++n;
+        out << "RISK " << cm_.size() << ' ' << age_.size() << ' ' << bounds_.size()
+            << ' ' << n << ' ' << enabled << '\n';
+        writeNumbers(out,cm_); writeNumbers(out,age_); writeNumbers(out,bounds_);
+        for (std::size_t i = 0; i < cells_.size(); ++i)
+        {
+            const Cell& c = cells_[i];
+            if (c.steps) out << i << ' ' << c.steps << ' ' << c.seconds << ' '
+                             << c.breakups << ' ' << c.exits << '\n';
+        }
+    }
+
+    void load(std::istream& in, bool enabled)
+    {
+        std::string tag;
+        std::size_t nc=0, na=0, nb=0, used=0;
+        bool savedEnabled;
+        if (!(in >> tag >> nc >> na >> nb >> used >> savedEnabled) || savedEnabled != enabled
+            || tag!="RISK" || nc!=cm_.size()
+            || na!=age_.size() || nb!=bounds_.size() || used>cells_.size())
+            throw std::runtime_error("Incompatible TCC pore risk checkpoint configuration");
+        matchNumbers(in,cm_); matchNumbers(in,age_); matchNumbers(in,bounds_);
+        for (std::size_t row = 0; row < used; ++row)
+        {
+            std::size_t i;
+            Cell c;
+            if (!(in >> i >> c.steps >> c.seconds >> c.breakups >> c.exits)
+                || i >= cells_.size() || cells_[i].steps || !c.steps || !(c.seconds > 0)
+                || !std::isfinite(c.seconds) || c.exits>c.steps || c.breakups>c.steps-c.exits)
+                throw std::runtime_error("Invalid TCC pore risk checkpoint cell");
+            cells_[i] = c;
+        }
+    }
+};
+
 // Track continuous episodes between DEM substeps and integrate their compression.
 struct LifetimeEvent
 {
     Motif motif;
     double birth, death, lifetime, covered, integral; // seconds; integral in (mN/grain)*s
     bool fullCoverage;
+    bool exited;
 };
 
 class Lifetime
@@ -569,6 +748,7 @@ public:
     // Return false when no force sample is available. A measured zero is valid.
     typedef std::function<bool(const Motif&, double&)> ReadCm;
     typedef std::function<void(const LifetimeEvent&)> Emit;
+    typedef std::function<bool(const Motif&)> InPore;
 
 private:
     struct Episode
@@ -580,6 +760,10 @@ private:
         double lastCm = 0;
         bool hasCm = false;
         bool fullCoverage = true;
+        bool inPore = false;
+        // Start bin of the last positive interval, for an endpoint roster
+        // change at the same physical time (including immediately on restart).
+        int previousRiskCell = -1;
 
         Episode(double t, bool known) : birth(t), knownBirth(known) {}
     };
@@ -590,7 +774,11 @@ private:
     double solverAnchor_ = 0;    // A resumed OpenFOAM clock can start at a rounded label.
     double physicalAnchor_ = 0;
     BodyId maxBodyId_ = -1;
-    std::uint64_t restoredOffset_ = 0;
+    std::uint64_t restoredOffset_ = 0, restoredExitOffset_ = 0;
+    PoreRisk risk_;
+    bool riskEnabled_ = false;
+    double hazardStart_ = 0;
+    bool needsPoreSeed_ = false;
 
     static void require(bool valid, const std::string& message)
     {
@@ -618,12 +806,25 @@ private:
         return time;
     }
 
-    static void updateLive(const Motif& key, Episode& e, double dt, const ReadCm& read)
+    // Assign every interval to its state at the left endpoint, including the
+    // final interval before death/exit and intervals of still-active motifs.
+    void recordExposure(const Motif& key, Episode& e, double dt)
     {
-        if (!e.knownBirth) return; // Cannot contribute a completed event.
+        if (dt <= 0) return;
+        e.previousRiskCell = e.inPore
+            ? risk_.cell(key.kind, e.knownBirth, lastTime_-e.birth, e.hasCm, e.lastCm)
+            : -1;
+        if (e.previousRiskCell >= 0) risk_.expose(e.previousRiskCell, dt);
+    }
+
+    void updateLive(const Motif& key, Episode& e, double dt, const ReadCm& read,
+                    const InPore& inPore)
+    {
+        recordExposure(key, e, dt);
+        e.inPore = riskEnabled_ && inPore && inPore(key);
         double value = 0;
         const bool measured = read && read(key, value) && std::isfinite(value);
-        if (dt > 0)
+        if (dt > 0 && e.knownBirth)
         {
             if (e.hasCm && measured)
             {
@@ -641,12 +842,15 @@ private:
         }
     }
 
-    void finish(const Motif& key, const Episode& e, double time,
-                const std::set<BodyId>& present, const Emit& emit) const
+    void finish(const Motif& key, Episode& e, double time,
+                const std::set<BodyId>& present, const Emit& emit)
     {
-        if (!e.knownBirth) return;
+        bool exited = false;
         for (int i = 0; i < memberCount(key.kind); ++i)
-            if (!present.count(key.ids[i])) return;
+            if (!present.count(key.ids[i])) { exited = true; break; }
+        recordExposure(key, e, time-lastTime_);
+        if (e.previousRiskCell >= 0) risk_.terminate(e.previousRiskCell, exited);
+        if (!e.knownBirth) return; // Its exact lifetime cannot enter a survival curve.
 
         // The motif is absent at time, so hold its last live sample only over
         // this final observation interval. An unavailable sample stays missing.
@@ -656,7 +860,7 @@ private:
         const double covered = full ? age : std::min(age, e.covered + (e.hasCm ? dt : 0));
         const double integral = e.integral + (e.hasCm ? dt*e.lastCm : 0);
         require(std::isfinite(integral), "compression integral overflow");
-        emit(LifetimeEvent{key, e.birth, time, age, covered, integral, full});
+        emit(LifetimeEvent{key, e.birth, time, age, covered, integral, full, exited});
     }
 
 public:
@@ -664,21 +868,40 @@ public:
     BodyId maxBodyId() const { return maxBodyId_; }
     void updateMaxBodyId(BodyId id) { maxBodyId_ = std::max(maxBodyId_, id); }
     std::uint64_t restoredOffset() const { return restoredOffset_; }
+    std::uint64_t restoredExitOffset() const { return restoredExitOffset_; }
+
+    void configurePoreRisk(const std::vector<double>& cm, const std::vector<double>& age,
+                           const std::vector<double>& bounds = {})
+    {
+        require(!sampled_, "pore risk settings cannot change within a run");
+        risk_.configure(cm, age, bounds);
+        riskEnabled_ = true;
+    }
+
+    bool needsPoreSeed() const { return needsPoreSeed_; }
+    void seedPoreLocation(const InPore& inPore)
+    {
+        if (!needsPoreSeed_) return;
+        for (auto& item : active_)
+            item.second.inPore = riskEnabled_ && inPore && inPore(item.first);
+        needsPoreSeed_ = false;
+    }
 
     // A preserved bond graph still needs a fresh force sample for every motif.
-    void advanceUnchanged(double solverTime, const ReadCm& read)
+    void advanceUnchanged(double solverTime, const ReadCm& read, const InPore& inPore = {})
     {
         const double time = observationTime(solverTime);
         require(sampled_, "missing first observation");
         for (auto& item : active_)
-            updateLive(item.first, item.second, time-lastTime_, read);
+            updateLive(item.first, item.second, time-lastTime_, read, inPore);
         lastTime_ = time;
     }
 
     void observe(double solverTime, const Motifs& motifs, const std::set<BodyId>& present,
-                 const ReadCm& read, const Emit& emit, bool knownBirths = true)
+                 const ReadCm& read, const Emit& emit, bool knownBirths = true, const InPore& inPore = {})
     {
         const double time = observationTime(solverTime);
+        if (!sampled_) hazardStart_ = time;
         if (!present.empty()) updateMaxBodyId(*present.rbegin());
         const double dt = sampled_ ? time-lastTime_ : 0;
         // Linear merge of sorted keys avoids reallocating persistent episodes.
@@ -694,12 +917,12 @@ public:
             else if (old == active_.end() || *now < old->first)
             {
                 auto fresh = active_.emplace_hint(old, *now, Episode(time, knownBirths));
-                updateLive(fresh->first, fresh->second, 0, read);
+                updateLive(fresh->first, fresh->second, 0, read, inPore);
                 ++now;
             }
             else
             {
-                updateLive(old->first, old->second, dt, read);
+                updateLive(old->first, old->second, dt, read, inPore);
                 ++old;
                 ++now;
             }
@@ -709,7 +932,8 @@ public:
     }
 
     // The caller flushes the raw event log before handing us its byte offset.
-    void dump(double solverTime, const std::string& directory, std::uint64_t bytes) const
+    void dump(double solverTime, const std::string& directory, std::uint64_t bytes,
+              std::uint64_t exitBytes) const
     {
         require(sampled_ && sameTime(physicalTime(solverTime), lastTime_),
                 "no matching observation for checkpoint");
@@ -717,9 +941,9 @@ public:
         const std::string temporary = path + ".tmp";
         std::ofstream out(temporary.c_str(), std::ios::trunc);
         require(out.good(), "cannot create " + temporary);
-        out << std::setprecision(17) << "TCC_EVENTS 2\n" << solverTime << ' ' << lastTime_
+        out << std::setprecision(17) << "TCC_EVENTS 3\n" << solverTime << ' ' << lastTime_
             << ' ' << referenceDiameter << ' ' << maxBodyId_ << ' ' << bytes
-            << ' ' << active_.size() << '\n';
+            << ' ' << active_.size() << ' ' << exitBytes << ' ' << hazardStart_ << '\n';
         for (const auto& item : active_)
         {
             const Motif& key = item.first;
@@ -727,11 +951,23 @@ public:
             out << static_cast<int>(key.kind);
             for (int i = 0; i < memberCount(key.kind); ++i) out << ' ' << key.ids[i];
             out << ' ' << e.birth << ' ' << e.knownBirth << ' ' << e.covered << ' '
-                << e.integral << ' ' << e.hasCm << ' ' << e.lastCm << ' ' << e.fullCoverage << '\n';
+                << e.integral << ' ' << e.hasCm << ' ' << e.lastCm << ' ' << e.fullCoverage
+                << ' ' << e.inPore << ' ' << e.previousRiskCell << '\n';
         }
+        risk_.save(out, riskEnabled_);
         out << "END\n";
         out.close();
         require(out.good(), "cannot write " + temporary);
+        if (riskEnabled_)
+        {
+            const std::string csvPath = directory + "/poreRisk.csv";
+            const std::string csvTemp = csvPath + ".tmp";
+            std::ofstream csv(csvTemp.c_str(), std::ios::trunc);
+            risk_.csv(csv);
+            csv.close();
+            require(csv.good(), "cannot write " + csvTemp);
+            require(std::rename(csvTemp.c_str(), csvPath.c_str()) == 0, "cannot replace " + csvPath);
+        }
         require(std::rename(temporary.c_str(), path.c_str()) == 0, "cannot replace " + path);
     }
 
@@ -748,18 +984,34 @@ public:
 
         std::ifstream in(path.c_str());
         Lifetime saved;
+        saved.risk_ = risk_.emptyCopy();
+        saved.riskEnabled_ = riskEnabled_;
         std::string tag;
         int version = 0;
         double stamp = 0;
         std::size_t count = 0;
         in >> tag >> version >> stamp >> saved.lastTime_ >> saved.referenceDiameter >> saved.maxBodyId_
            >> saved.restoredOffset_ >> count;
-        require(in.good() && tag == "TCC_EVENTS" && version == 2 && std::isfinite(stamp)
+        require(in.good() && tag == "TCC_EVENTS" && (version == 2 || version == 3) && std::isfinite(stamp)
                 && std::isfinite(saved.lastTime_)
                 && std::isfinite(expectedTime)
                 && (sameTime(stamp, expectedTime) || (sameDirectory && sameDirectory(stamp)))
                 && std::isfinite(saved.referenceDiameter) && saved.referenceDiameter >= 0
                 && saved.maxBodyId_ >= -1, "invalid header or timestamp in " + path);
+
+        if (version == 3)
+        {
+            in >> saved.restoredExitOffset_ >> saved.hazardStart_;
+            require(in.good() && std::isfinite(saved.hazardStart_) && saved.hazardStart_<=saved.lastTime_,
+                    "invalid pore risk tracking origin");
+        }
+        else
+        {
+            // Version 2 recorded lifetimes but neither past pore exposure nor
+            // discharged episodes. Coverage begins at the recovered clock.
+            saved.hazardStart_ = saved.lastTime_;
+            saved.needsPoreSeed_ = true;
+        }
 
         for (std::size_t j = 0; j < count; ++j)
         {
@@ -777,11 +1029,13 @@ public:
             Episode e(0, false);
             in >> e.birth >> e.knownBirth >> e.covered >> e.integral >> e.hasCm >> e.lastCm
                >> e.fullCoverage;
-            require(in.good() && std::isfinite(e.birth) && e.birth <= saved.lastTime_ && e.covered >= 0
+            if (version == 3) in >> e.inPore >> e.previousRiskCell;
+            require(in.good() && saved.risk_.validPriorCell(e.previousRiskCell,key.kind) && std::isfinite(e.birth) && e.birth <= saved.lastTime_ && e.covered >= 0
                     && std::isfinite(e.covered) && std::isfinite(e.integral) && std::isfinite(e.lastCm),
                     "invalid episode in " + path);
             require(saved.active_.emplace(key, e).second, "duplicate active motif in " + path);
         }
+        if (version == 3) saved.risk_.load(in, saved.riskEnabled_);
         in >> tag;
         require(!in.fail() && tag == "END" && (in >> std::ws).eof(),
                 "truncated or trailing checkpoint data in " + path);
@@ -799,13 +1053,15 @@ class EventLog
     std::ofstream out_;
     std::string path_;
     bool dirty_ = false;
+    bool exitLog_;
 
-    static const std::string& header()
+    const std::string& header() const
     {
         static const std::string h =
             "motif,member_ids,birth_s,death_s,lifetime_s,CM_mean_mN_per_grain,"
             "CM_coverage_s,CM_integral_mN_s_per_grain,CM_observed_mean_mN_per_grain\n";
-        return h;
+        static const std::string exits = "motif,member_ids,birth_s,exit_s,lifetime_s\n";
+        return exitLog_ ? exits : h;
     }
 
     static bool fileSize(const std::string& path, std::uint64_t& size)
@@ -822,7 +1078,7 @@ class EventLog
         throw std::runtime_error("Cannot inspect " + path + ": " + std::strerror(errno));
     }
 
-    static void readHeader(std::istream& in, const std::string& path)
+    void readHeader(std::istream& in, const std::string& path) const
     {
         std::string line;
         if (!std::getline(in, line) || in.eof() || line + '\n' != header())
@@ -848,6 +1104,8 @@ class EventLog
     }
 
 public:
+    explicit EventLog(bool exits = false) : exitLog_(exits) {}
+
     void openNew(const std::string& path)
     {
         openOutput(path, std::ios::trunc);
@@ -912,18 +1170,23 @@ public:
 
     void append(const LifetimeEvent& e)
     {
+        if (e.exited != exitLog_) throw std::logic_error("Wrong TCC event destination");
         out_ << name(e.motif.kind) << ',';
         for (int i = 0; i < memberCount(e.motif.kind); ++i)
         {
             if (i) out_ << ' ';
             out_ << e.motif.ids[i];
         }
-        out_ << ',' << e.birth << ',' << e.death << ',' << e.lifetime << ',';
-        if (e.fullCoverage && e.lifetime > 0) out_ << e.integral/e.lifetime;
-        out_ << ',' << e.covered << ',';
-        if (e.covered > 0) out_ << e.integral;
-        out_ << ',';
-        if (e.covered > 0) out_ << e.integral/e.covered;
+        out_ << ',' << e.birth << ',' << e.death << ',' << e.lifetime;
+        if (!exitLog_)
+        {
+            out_ << ',';
+            if (e.fullCoverage && e.lifetime > 0) out_ << e.integral/e.lifetime;
+            out_ << ',' << e.covered << ',';
+            if (e.covered > 0) out_ << e.integral;
+            out_ << ',';
+            if (e.covered > 0) out_ << e.integral/e.covered;
+        }
         out_ << '\n';
         if (!out_) throw std::runtime_error("Failed to append to " + path_);
         dirty_ = true;
@@ -953,6 +1216,9 @@ struct Foam::openHFDIBDEM::TccAnalysis
     standardTcc::Detector detector;
     standardTcc::Lifetime lifetime;
     standardTcc::EventLog events;
+    standardTcc::EventLog exits{true};
+    bool poreRisk = false;
+    standardTcc::Point poreMin{}, poreMax{};
 };
 
 using namespace Foam;
@@ -1059,6 +1325,40 @@ recordSimulation_(readBool(HFDIBDEMDict_.lookup("recordSimulation")))
             }
         }
         tccReferenceBounded_ = true;
+    }
+
+    if (recordTccLifetimes_ && HFDIBDEMDict_.found("tccPoreRisk"))
+    {
+        const dictionary& risk = HFDIBDEMDict_.subDict("tccPoreRisk");
+        const vector low(risk.lookup("minBound"));
+        const vector high(risk.lookup("maxBound"));
+        const scalarList cmEdges(risk.lookup("cmEdges"));
+        const scalarList ageEdges(risk.lookup("ageEdges"));
+        std::vector<double> bounds;
+        for (int d = 0; d < 3; ++d)
+        {
+            if (!std::isfinite(low[d]) || !std::isfinite(high[d]) || low[d] >= high[d])
+            {
+                FatalIOErrorInFunction(risk) << "Invalid tccPoreRisk bounds" << exit(FatalIOError);
+            }
+            tccAnalysis_->poreMin[d] = low[d];
+            tccAnalysis_->poreMax[d] = high[d];
+            bounds.push_back(low[d]);
+            bounds.push_back(high[d]);
+        }
+        try
+        {
+            tccAnalysis_->lifetime.configurePoreRisk
+            (
+                std::vector<double>(cmEdges.begin(), cmEdges.end()),
+                std::vector<double>(ageEdges.begin(), ageEdges.end()), bounds
+            );
+            tccAnalysis_->poreRisk = true;
+        }
+        catch (const std::exception& e)
+        {
+            FatalIOErrorInFunction(risk) << e.what() << exit(FatalIOError);
+        }
     }
 
     wallMotionInfo::clear();
@@ -2117,7 +2417,8 @@ void openHFDIBDEM::observeTcc
         tccAnalysis_->lifetime.updateMaxBodyId(lastTccBodyId_);
         const auto emit = [this](const standardTcc::LifetimeEvent& event)
         {
-            tccAnalysis_->events.append(event);
+            if (event.exited) tccAnalysis_->exits.append(event);
+            else tccAnalysis_->events.append(event);
         };
         if (tccAnalysis_->lifetime.referenceDiameter == 0)
         {
@@ -2134,9 +2435,12 @@ void openHFDIBDEM::observeTcc
         // load. At startup and at an instantaneous roster change no contact
         // solve has occurred for this configuration.
         std::unique_ptr<standardTcc::CompressionFrame> frame;
-        if (contacts && !motifs.empty())
+        if ((contacts || tccAnalysis_->poreRisk) && !motifs.empty())
         {
             frame.reset(new standardTcc::CompressionFrame(particles));
+        }
+        if (contacts && frame)
+        {
             for (const auto& rankContacts : *contacts)
             {
                 for (const auto& contact : rankContacts)
@@ -2149,15 +2453,20 @@ void openHFDIBDEM::observeTcc
                 }
             }
         }
-        const auto readCm = [&frame](const standardTcc::Motif& motif, double& value)
+        const auto readCm = [&frame, contacts](const standardTcc::Motif& motif, double& value)
         {
-            if (!frame) return false;
+            if (!frame || !contacts) return false;
             value = frame->compression(motif);
             return std::isfinite(value);
         };
+        const auto inPore = [this, &frame](const standardTcc::Motif& motif)
+        {
+            return tccAnalysis_->poreRisk && frame
+                && frame->centroidInBox(motif, tccAnalysis_->poreMin, tccAnalysis_->poreMax);
+        };
         if (tccAnalysis_->detector.topologyUnchanged())
         {
-            tccAnalysis_->lifetime.advanceUnchanged(sampleTime, readCm);
+            tccAnalysis_->lifetime.advanceUnchanged(sampleTime, readCm, inPore);
             return;
         }
 
@@ -2175,9 +2484,9 @@ void openHFDIBDEM::observeTcc
                 if (n <= previousActive && motif.ids[n-1] <= previousMaxId)
                     preexisting.insert(motif);
             }
-            tccAnalysis_->lifetime.observe(sampleTime, preexisting, present, readCm, emit, false);
+            tccAnalysis_->lifetime.observe(sampleTime, preexisting, present, readCm, emit, false, inPore);
         }
-        tccAnalysis_->lifetime.observe(sampleTime, motifs, present, readCm, emit, knownBirths);
+        tccAnalysis_->lifetime.observe(sampleTime, motifs, present, readCm, emit, knownBirths, inPore);
     }
     catch (const std::exception& e)
     {
@@ -2193,11 +2502,30 @@ void openHFDIBDEM::openTccEventLog(const bool startTime0)
     const fileName outputDir(caseDir/"postProcessing");
     mkDir(outputDir);
     const fileName path(outputDir/"tccLifetimeEvents.csv");
+    const fileName exitPath(outputDir/"tccLifetimeExits.csv");
     try
     {
-        if (startTime0) tccAnalysis_->events.openNew(path.c_str());
-        else if (tccRestored_) tccAnalysis_->events.resume(path.c_str(), tccAnalysis_->lifetime.restoredOffset());
-        else tccAnalysis_->events.resumeLegacy(path.c_str(), mesh_.time().value());
+        if (startTime0)
+        {
+            tccAnalysis_->events.openNew(path.c_str());
+            tccAnalysis_->exits.openNew(exitPath.c_str());
+        }
+        else
+        {
+            if (tccRestored_)
+                tccAnalysis_->events.resume(path.c_str(), tccAnalysis_->lifetime.restoredOffset());
+            else tccAnalysis_->events.resumeLegacy(path.c_str(), mesh_.time().value());
+
+            const auto offset = tccAnalysis_->lifetime.restoredExitOffset();
+            if (tccRestored_ && offset > 0) tccAnalysis_->exits.resume(exitPath.c_str(), offset);
+            else
+            {
+                tccAnalysis_->exits.resumeLegacy(exitPath.c_str(), mesh_.time().value());
+                Info << "TCC: source snapshot has no previous exit-log checkpoint. "
+                     << "Exit-aware survival data before " << mesh_.time().timeName()
+                     << " are not guaranteed complete." << endl;
+            }
+        }
     }
     catch (const std::exception& e)
     {
@@ -2219,7 +2547,8 @@ void openHFDIBDEM::writeTcc(const fileName& snapshotDir)
     mkDir(directory);
     try
     {
-        tccAnalysis_->lifetime.dump(mesh_.time().value(), directory.c_str(), tccAnalysis_->events.snapshotOffset());
+        tccAnalysis_->lifetime.dump(mesh_.time().value(), directory.c_str(),
+            tccAnalysis_->events.snapshotOffset(), tccAnalysis_->exits.snapshotOffset());
     }
     catch (const std::exception& e)
     {
@@ -2379,6 +2708,25 @@ void openHFDIBDEM::initialize
 
         restoreTcc(fileName(recordOutDir_)/runTime);
         restartSimulation(body, refineF, runTime);
+        if (recordTccLifetimes_ && Pstream::master() && tccAnalysis_->poreRisk &&
+            tccAnalysis_->lifetime.needsPoreSeed())
+        {
+            // A legacy snapshot can contain accurate episode ages/loads but
+            // no pore flags. Use these restored, unmoved body coordinates for
+            // the left endpoint of the first new substep.
+            std::vector<standardTcc::Particle> particles;
+            forAll(immersedBodies_, i)
+            {
+                if (!immersedBodies_[i].getIsActive()) continue;
+                const vector p = immersedBodies_[i].getGeomModel().getCoM();
+                particles.push_back({tccBodyIds_[i], {{p.x(), p.y(), p.z()}}});
+            }
+            const standardTcc::CompressionFrame positions(particles);
+            tccAnalysis_->lifetime.seedPoreLocation([this, &positions](const standardTcc::Motif& motif)
+            {
+                return positions.centroidInBox(motif, tccAnalysis_->poreMin, tccAnalysis_->poreMax);
+            });
+        }
         tccLastSlots_ = tccLastActive_ = immersedBodies_.size();
         if (recordTccLifetimes_)
         {
@@ -3562,7 +3910,11 @@ void openHFDIBDEM::updateDEM(volScalarField& body,volScalarField& refineF)
 
     if (recordTccLifetimes_ && Pstream::master())
     {
-        try { tccAnalysis_->events.flush(); }
+        try
+        {
+            tccAnalysis_->events.flush();
+            tccAnalysis_->exits.flush();
+        }
         catch (const std::exception& e)
         {
             FatalErrorInFunction << "Flushing TCC lifetime events: " << e.what()
