@@ -32,6 +32,17 @@ recordSimulation true;
 
 recordFirstTimeStep true;
 
+// Track each DEM substep and record internal breakups in postProcessing/tccLifetimeEvents.csv.
+recordTccLifetimes true;
+
+// Use the same reference-diameter population as analyze_standard_tcc.py.
+// The online motif search itself covers the entire active particle system.
+tccReferenceRegion
+{
+    minBound (-0.020 0.025 -0.020);
+    maxBound ( 0.020 0.075  0.020);
+}
+
 nSolidsInDomain 3000;
 
 outputSetup

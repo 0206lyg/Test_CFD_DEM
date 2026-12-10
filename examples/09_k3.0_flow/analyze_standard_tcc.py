@@ -10,7 +10,7 @@ Columns, units, sample selection, normalization, and undefined-value handling
 match analyze_tcc.py (Test_CFD_DEM source blob 2ee0c09c6b93e7b2a0b35c5bd4d9cd52f8cf037d).
 
 The single-species, nonperiodic modified Voronoi graph uses fc=0.82 by default.
-The maximum candidate bond length is 1.41 times the median volume-equivalent
+The maximum candidate bond length is 1.337 times the median volume-equivalent
 diameter in the first nonempty upper region. This fixed scale applies at all
 times to spheres and STL centers alike; --bond-cutoff overrides it.
 The five standard TCC motifs are identified by their rings and spindles
@@ -40,7 +40,7 @@ BOUNDS_M = (-0.020, 0.020, 0.025, 0.075, -0.020, 0.020)
 PORE_BOUNDS_M = (-0.005, 0.005, 0.025, 0.035, -0.005, 0.005)
 BOUND_EPS = 1.0e-12
 BOND_CUTOFF_M = None           # Explicit distance overrides factor/diameter.
-BOND_CUTOFF_FACTOR = 1.41      # Maximum candidate distance in reference diameters.
+BOND_CUTOFF_FACTOR = 1.337     # Maximum candidate distance in reference diameters.
 VORONOI_FC = 0.82              # Modified Voronoi screening parameter.
 REFERENCE_DIAMETER_M = None    # Infer once from first populated upper snapshot.
 CONTACT_FORCE_EPS_N = 1.0e-15  # Particle eligibility only, not a force-term cutoff.
