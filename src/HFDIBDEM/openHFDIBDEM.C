@@ -44,11 +44,916 @@ Contributors
 #include "defineExternVars.H"
 #include "parameters.H"
 #include "finiteWallGeometry.H"
+#include "mathematicalConstants.H"
 
 #define ORDER 2
 
 #include <fstream>
 #include <iomanip>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <locale>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace standardTcc
+{
+
+// Modified Voronoi bonds and the standard 4A, 5A, 6Z, 6A and 7A motifs.
+constexpr double BOND_CUTOFF_FACTOR = 1.337;
+
+enum Kind { FOUR_A, FIVE_A, SIX_Z, SIX_A, SEVEN_A, KIND_COUNT };
+typedef long long BodyId;
+typedef std::array<double, 3> Point;
+
+inline int memberCount(Kind kind)
+{
+    static const int counts[] = {4, 5, 6, 6, 7};
+    return counts[kind];
+}
+
+inline const char* name(Kind kind)
+{
+    static const char* const names[] = {"4A", "5A", "6Z", "6A", "7A"};
+    return names[kind];
+}
+
+struct Particle
+{
+    BodyId id;
+    Point point;
+};
+
+struct Motif
+{
+    Kind kind;
+    std::array<BodyId, 7> ids; // Ascending member IDs, followed by zero padding.
+    bool operator<(const Motif& other) const
+    {
+        return kind < other.kind || (kind == other.kind && ids < other.ids);
+    }
+};
+typedef std::set<Motif> Motifs;
+
+namespace detail
+{
+
+typedef std::vector<int> Neighbors;
+typedef std::vector<Neighbors> Graph;
+typedef std::array<long long, 3> Cell;
+
+struct CellHash
+{
+    std::size_t operator()(const Cell& cell) const
+    {
+        std::size_t seed = 0;
+        for (auto coordinate : cell)
+        {
+            seed ^= std::hash<long long>()(coordinate) + 0x9e3779b9U
+                + (seed << 6) + (seed >> 2);
+        }
+        return seed;
+    }
+};
+
+inline Point difference(const Point& a, const Point& b)
+{
+    return {{a[0] - b[0], a[1] - b[1], a[2] - b[2]}};
+}
+
+inline double dotProduct(const Point& a, const Point& b)
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+struct Candidate
+{
+    double squared;
+    int index;
+    Point delta;
+};
+
+typedef std::array<int, 2> BondPair;
+typedef std::vector<std::vector<Candidate> > CandidateLists;
+
+inline double checkedSquaredCutoff(double cutoff)
+{
+    const double squared = cutoff * cutoff;
+    if (!(cutoff > 0 && squared > 0 && std::isfinite(squared)))
+        throw std::invalid_argument("TCC cutoff must be positive and finite");
+    return squared;
+}
+
+inline void findPairs(const std::vector<Particle>& particles, double radius,
+                      std::vector<BondPair>& pairs)
+{
+    const double radiusSquared = checkedSquaredCutoff(radius);
+    const int n = static_cast<int>(particles.size());
+    pairs.clear();
+    std::unordered_map<Cell, Neighbors, CellHash> cells;
+    cells.reserve(n);
+    for (int i = 0; i < n; ++i)
+    {
+        const Point& p = particles[i].point;
+        Cell home;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            const double coordinate = std::floor(p[axis] / radius);
+            if (!std::isfinite(coordinate) || std::abs(coordinate)
+                >= static_cast<double>(std::numeric_limits<long long>::max()))
+                throw std::invalid_argument("Invalid TCC particle coordinate");
+            home[axis] = static_cast<long long>(coordinate);
+        }
+
+        for (int x = -1; x <= 1; ++x)
+        for (int y = -1; y <= 1; ++y)
+        for (int z = -1; z <= 1; ++z)
+        {
+            const Cell cell = {{home[0] + x, home[1] + y, home[2] + z}};
+            const auto found = cells.find(cell);
+            if (found == cells.end()) continue;
+            for (int j : found->second)
+            {
+                const Point delta = difference(p, particles[j].point);
+                const double squared = dotProduct(delta, delta);
+                if (squared < radiusSquared) pairs.push_back({{i, j}});
+            }
+        }
+        cells[home].push_back(i);
+    }
+}
+
+inline void screenedGraph(const std::vector<Particle>& particles, double cutoffSquared,
+                          const std::vector<BondPair>& pairs, CandidateLists& candidates, Graph& graph)
+{
+    const int n = static_cast<int>(particles.size());
+    candidates.resize(n);
+    graph.resize(n);
+    for (auto& list : candidates) list.clear();
+    for (auto& list : graph) list.clear();
+
+    for (const BondPair& pair : pairs)
+    {
+        const int i = pair[0], j = pair[1];
+        const Point delta = difference(particles[i].point, particles[j].point);
+        const double squared = dotProduct(delta, delta);
+        if (squared < cutoffSquared)
+        {
+            candidates[i].push_back({squared, j, delta});
+            candidates[j].push_back({squared, i, {{-delta[0], -delta[1], -delta[2]}}});
+        }
+    }
+
+    for (int i = 0; i < n; ++i)
+    {
+        auto& ordered = candidates[i];
+        std::sort(ordered.begin(), ordered.end(), [](const Candidate& a, const Candidate& b)
+        {
+            return a.squared < b.squared || (a.squared == b.squared && a.index < b.index);
+        });
+
+        for (std::size_t j = 0; j < ordered.size(); ++j)
+        {
+            const Candidate& ij = ordered[j];
+            bool retained = true;
+            for (std::size_t k = 0; k < j; ++k)
+            {
+                // A closer candidate can screen ij even if it was screened itself.
+                const Candidate& ik = ordered[k];
+                const Point jk = difference(particles[ij.index].point, particles[ik.index].point);
+                const double denominator = ik.squared + dotProduct(jk, jk);
+                const double numerator = dotProduct(ij.delta, ik.delta) - dotProduct(ij.delta, jk);
+                if (denominator != 0 && numerator / denominator - 0.82 > 1.e-6)
+                {
+                    retained = false;
+                    break;
+                }
+            }
+            if (retained)
+            {
+                // Retention at either endpoint admits the undirected bond.
+                graph[i].push_back(ij.index);
+                graph[ij.index].push_back(i);
+            }
+        }
+    }
+
+    for (auto& neighbors : graph)
+    {
+        std::sort(neighbors.begin(), neighbors.end());
+        neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+    }
+}
+
+inline bool contains(const Neighbors& sorted, int v)
+{
+    return std::binary_search(sorted.begin(), sorted.end(), v);
+}
+
+inline void addMotif(Motifs& result, const std::vector<Particle>& particles,
+                     Kind kind, std::initializer_list<int> members)
+{
+    Motif key = {kind, {}};
+    int i = 0;
+    for (int v : members) key.ids[i++] = particles[v].id;
+    std::sort(key.ids.begin(), key.ids.begin() + i);
+    result.insert(key);
+}
+
+struct CappedTriangle
+{
+    int tip;
+    int cap1;
+    int cap2;
+    bool cappedBy(int vertex) const { return cap1 == vertex || cap2 == vertex; }
+};
+
+inline void triangleMotifs(const Graph& graph, const std::vector<Particle>& particles, Motifs& result)
+{
+    Neighbors common, caps;
+    std::vector<CappedTriangle> triangles;
+    for (int a = 0; a < static_cast<int>(graph.size()); ++a)
+    for (int b : graph[a])
+    {
+        if (b <= a) continue;
+        common.clear();
+        std::set_intersection(graph[a].begin(), graph[a].end(), graph[b].begin(), graph[b].end(),
+                              std::back_inserter(common));
+        triangles.clear();
+        for (int c : common)
+        {
+            caps.clear();
+            std::set_intersection(common.begin(), common.end(), graph[c].begin(), graph[c].end(),
+                                  std::back_inserter(caps));
+            if (caps.size() == 1 && c > b)
+                addMotif(result, particles, FOUR_A, {a, b, c, caps[0]});
+            if (caps.size() == 2)
+            {
+                if (c > b) addMotif(result, particles, FIVE_A, {a, b, c, caps[0], caps[1]});
+                triangles.push_back({c, caps[0], caps[1]});
+            }
+        }
+
+        // Pairs of sp3c rings sharing ab give 6Z if their other ring
+        // vertices cap one another and their spindle sets are disjoint.
+        for (std::size_t i = 0; i < triangles.size(); ++i)
+        for (std::size_t j = i + 1; j < triangles.size(); ++j)
+        {
+            const CappedTriangle& first = triangles[i];
+            const CappedTriangle& second = triangles[j];
+            if (first.cappedBy(second.tip) && second.cappedBy(first.tip)
+                && !first.cappedBy(second.cap1) && !first.cappedBy(second.cap2))
+                addMotif(result, particles, SIX_Z,
+                         {a, b, first.cap1, first.cap2, second.cap1, second.cap2});
+        }
+    }
+}
+
+inline bool hasThirdSpindle(const Graph& graph, const std::array<int, 5>& ring,
+                            int size, int u, int v)
+{
+    for (int w : graph[ring[0]])
+    {
+        if (w == u || w == v) continue;
+        int k = 1;
+        while (k < size && contains(graph[ring[k]], w)) ++k;
+        if (k == size) return true;
+    }
+    return false;
+}
+
+// Grow an induced path from its smallest vertex. A bond back to its
+// start completes a 4/5 cycle, or a triangle that cannot be extended.
+inline void extendRing(const Graph& graph, const std::vector<Particle>& particles, Motifs& result,
+                       const Neighbors& common, int u, int v, std::array<int, 5>& ring, int length)
+{
+    for (int vertex : graph[ring[length - 1]])
+    {
+        if (vertex <= ring[0] || !contains(common, vertex)
+            || std::find(ring.begin() + 1, ring.begin() + length, vertex) != ring.begin() + length)
+            continue;
+
+        bool hasChord = false;
+        for (int k = 1; k + 1 < length; ++k)
+            if (contains(graph[ring[k]], vertex)) { hasChord = true; break; }
+        if (hasChord) continue;
+        ring[length] = vertex;
+        const int size = length + 1;
+        if (length >= 2 && contains(graph[ring[0]], vertex))
+        {
+            if (size < 4 || ring[1] >= vertex || hasThirdSpindle(graph, ring, size, u, v))
+                continue;
+            if (size == 4) addMotif(result, particles, SIX_A, {ring[0], ring[1], ring[2], ring[3], u, v});
+            else addMotif(result, particles, SEVEN_A, {ring[0], ring[1], ring[2], ring[3], ring[4], u, v});
+        }
+        else if (size < 5 && size < static_cast<int>(common.size()))
+            extendRing(graph, particles, result, common, u, v, ring, size);
+    }
+}
+
+inline void ringMotifs(const Graph& graph, const std::vector<Particle>& particles, Motifs& result)
+{
+    std::vector<int> sharedCount(graph.size(), 0);
+    Neighbors touched, common;
+    for (int u = 0; u < static_cast<int>(graph.size()); ++u)
+    {
+        if (graph[u].size() < 4) continue;
+        touched.clear();
+        for (int w : graph[u])
+        for (int v : graph[w])
+        {
+            if (v <= u) continue;
+            if (sharedCount[v]++ == 0) touched.push_back(v);
+        }
+        for (int v : touched)
+        {
+            const int nCommon = sharedCount[v];
+            sharedCount[v] = 0;
+            if (nCommon < 4) continue;
+            common.clear();
+            std::set_intersection(graph[u].begin(), graph[u].end(), graph[v].begin(), graph[v].end(),
+                                  std::back_inserter(common));
+            std::array<int, 5> ring;
+            for (int start : common)
+            {
+                ring[0] = start;
+                extendRing(graph, particles, result, common, u, v, ring, 1);
+            }
+        }
+    }
+}
+inline Motifs classifyGraph(const Graph& graph, const std::vector<Particle>& particles)
+{
+    Motifs result;
+    triangleMotifs(graph, particles, result);
+    ringMotifs(graph, particles, result);
+    return result;
+}
+} // namespace detail
+
+// The caller supplies globally unique body IDs and stable snapshot order
+// (the latter breaks equal-distance ties in modified Voronoi screening).
+inline Motifs classify(const std::vector<Particle>& particles, double absoluteCutoff)
+{
+    detail::Graph graph;
+    detail::CandidateLists candidates;
+    std::vector<detail::BondPair> pairs;
+    detail::findPairs(particles, absoluteCutoff, pairs);
+    detail::screenedGraph(particles, detail::checkedSquaredCutoff(absoluteCutoff), pairs, candidates, graph);
+    return detail::classifyGraph(graph, particles);
+}
+
+class Detector
+{
+    double referenceCutoff_ = 0;
+    std::vector<Particle> referenceParticles_;
+    std::vector<detail::BondPair> pairs_;
+    detail::CandidateLists candidates_;
+    detail::Graph previousGraph_, graph_;
+    Motifs motifs_;
+    bool unchanged_ = false;
+
+public:
+    bool topologyUnchanged() const { return unchanged_; }
+
+    const Motifs& classify(const std::vector<Particle>& particles, double absoluteCutoff)
+    {
+        const double squaredCutoff = detail::checkedSquaredCutoff(absoluteCutoff);
+        const bool sameIds = referenceCutoff_ > 0 && referenceParticles_.size() == particles.size()
+            && std::equal(referenceParticles_.begin(), referenceParticles_.end(), particles.begin(),
+                          [](const Particle& a, const Particle& b) { return a.id == b.id; });
+        bool rebuild = !sameIds || absoluteCutoff != referenceCutoff_;
+        if (!rebuild)
+        {
+            const double limit = 0.05 * absoluteCutoff;
+            for (std::size_t i = 0; i < particles.size(); ++i)
+            {
+                const Point delta = detail::difference(particles[i].point, referenceParticles_[i].point);
+                if (!(detail::dotProduct(delta, delta) <= limit * limit))
+                {
+                    rebuild = true;
+                    break;
+                }
+            }
+        }
+        if (rebuild)
+        {
+            // An omitted pair starts at >=1.125r and can approach by at
+            // most 2*0.05r before a rebuild. It cannot enter the strict r cutoff.
+            detail::findPairs(particles, 1.125 * absoluteCutoff, pairs_);
+            referenceParticles_ = particles;
+            referenceCutoff_ = absoluteCutoff;
+        }
+        detail::screenedGraph(particles, squaredCutoff, pairs_, candidates_, graph_);
+        unchanged_ = sameIds && graph_ == previousGraph_;
+        if (!unchanged_)
+        {
+            motifs_ = detail::classifyGraph(graph_, particles);
+            previousGraph_.swap(graph_);
+        }
+        return motifs_;
+    }
+};
+
+// External normal and tangential contact loads on one motif.
+class CompressionFrame
+{
+    struct PairForce
+    {
+        BodyId partner;
+        Point force; // Normal plus tangential force on this endpoint.
+    };
+
+    struct Grain
+    {
+        Point position;
+        Point wall;
+        std::vector<PairForce> pairs;
+    };
+
+    std::unordered_map<BodyId, Grain> grains_;
+
+public:
+    explicit CompressionFrame(const std::vector<Particle>& particles)
+    {
+        grains_.reserve(particles.size());
+        for (const Particle& p : particles)
+        {
+            if (!grains_.emplace(p.id, Grain{p.point, {}, {}}).second)
+                throw std::invalid_argument("Duplicate grain ID in TCC compression frame");
+        }
+    }
+
+    void addWall(BodyId id, const Point& forceOnGrain)
+    {
+        Point& wall = grains_.at(id).wall;
+        for (int j = 0; j < 3; ++j) wall[j] += forceOnGrain[j];
+    }
+
+    // Supply each interparticle contact once, with the solver's first-endpoint
+    // sign. Keep individual contacts so internal forces can be omitted even
+    // when they are much larger than external loads on the same grain.
+    void addPair(BodyId first, BodyId second, const Point& forceOnFirst)
+    {
+        if (first == second) throw std::invalid_argument("TCC contact endpoints coincide");
+        Grain& a = grains_.at(first);
+        Grain& b = grains_.at(second);
+        a.pairs.push_back({second, forceOnFirst});
+        b.pairs.push_back({first, {{-forceOnFirst[0], -forceOnFirst[1], -forceOnFirst[2]}}});
+    }
+
+    double compression(const Motif& motif) const
+    {
+        const int count = memberCount(motif.kind);
+        std::array<const Grain*, 7> members;
+        Point centroid = {};
+        for (int i = 0; i < count; ++i)
+        {
+            members[i] = &grains_.at(motif.ids[i]);
+            for (int j = 0; j < 3; ++j) centroid[j] += members[i]->position[j];
+        }
+        for (double& component : centroid) component /= count;
+
+        double virial = 0, sumSquared = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            const Grain& grain = *members[i];
+            const Point r = detail::difference(grain.position, centroid);
+            Point external = grain.wall;
+            for (const PairForce& contact : grain.pairs)
+            {
+                if (std::binary_search(motif.ids.begin(), motif.ids.begin() + count, contact.partner))
+                    continue;
+                for (int j = 0; j < 3; ++j) external[j] += contact.force[j];
+            }
+            virial += detail::dotProduct(r, external);
+            sumSquared += detail::dotProduct(r, r);
+        }
+        const double radiusOfGyration = std::sqrt(sumSquared / count);
+        if (!(radiusOfGyration > 0)) return std::numeric_limits<double>::quiet_NaN();
+        return -1000.0 * virial / (count * radiusOfGyration);
+    }
+};
+
+// Track continuous episodes between DEM substeps and integrate their compression.
+struct LifetimeEvent
+{
+    Motif motif;
+    double birth, death, lifetime, covered, integral; // seconds; integral in (mN/grain)*s
+    bool fullCoverage;
+};
+
+class Lifetime
+{
+public:
+    // Return false when no force sample is available. A measured zero is valid.
+    typedef std::function<bool(const Motif&, double&)> ReadCm;
+    typedef std::function<void(const LifetimeEvent&)> Emit;
+
+private:
+    struct Episode
+    {
+        double birth;
+        bool knownBirth;
+        double covered = 0;
+        double integral = 0;
+        double lastCm = 0;
+        bool hasCm = false;
+        bool fullCoverage = true;
+
+        Episode(double t, bool known) : birth(t), knownBirth(known) {}
+    };
+
+    std::map<Motif, Episode> active_;
+    bool sampled_ = false;
+    double lastTime_ = 0;        // Monotonic physical time written to the raw log.
+    double solverAnchor_ = 0;    // A resumed OpenFOAM clock can start at a rounded label.
+    double physicalAnchor_ = 0;
+    BodyId maxBodyId_ = -1;
+    std::uint64_t restoredOffset_ = 0;
+
+    static void require(bool valid, const std::string& message)
+    {
+        if (!valid) throw std::runtime_error("TCC lifetime: " + message);
+    }
+
+    static bool sameTime(double a, double b)
+    {
+        return std::isfinite(a) && std::isfinite(b)
+            && std::abs(a-b) <= 128*std::numeric_limits<double>::epsilon()
+            *std::max(1.0, std::max(std::abs(a), std::abs(b)));
+    }
+
+    double physicalTime(double solverTime) const
+    {
+        return solverAnchor_ == physicalAnchor_ ? solverTime
+            : physicalAnchor_ + (solverTime - solverAnchor_);
+    }
+
+    double observationTime(double solverTime) const
+    {
+        const double time = physicalTime(solverTime);
+        require(std::isfinite(time) && (!sampled_ || time >= lastTime_),
+                "non-finite or decreasing observation time");
+        return time;
+    }
+
+    static void updateLive(const Motif& key, Episode& e, double dt, const ReadCm& read)
+    {
+        if (!e.knownBirth) return; // Cannot contribute a completed event.
+        double value = 0;
+        const bool measured = read && read(key, value) && std::isfinite(value);
+        if (dt > 0)
+        {
+            if (e.hasCm && measured)
+            {
+                e.integral += dt*(0.5*e.lastCm + 0.5*value);
+                e.covered += dt;
+            }
+            else e.fullCoverage = false;
+        }
+        // A same-time roster check can lack a fresh force solution. Retain the
+        // valid sample just taken at this instant for surviving motifs.
+        if (measured || dt > 0)
+        {
+            e.hasCm = measured;
+            e.lastCm = measured ? value : 0;
+        }
+    }
+
+    void finish(const Motif& key, const Episode& e, double time,
+                const std::set<BodyId>& present, const Emit& emit) const
+    {
+        if (!e.knownBirth) return;
+        for (int i = 0; i < memberCount(key.kind); ++i)
+            if (!present.count(key.ids[i])) return;
+
+        // The motif is absent at time, so hold its last live sample only over
+        // this final observation interval. An unavailable sample stays missing.
+        const double dt = time - lastTime_;
+        const double age = time - e.birth;
+        const bool full = age > 0 && e.fullCoverage && (dt == 0 || e.hasCm);
+        const double covered = full ? age : std::min(age, e.covered + (e.hasCm ? dt : 0));
+        const double integral = e.integral + (e.hasCm ? dt*e.lastCm : 0);
+        require(std::isfinite(integral), "compression integral overflow");
+        emit(LifetimeEvent{key, e.birth, time, age, covered, integral, full});
+    }
+
+public:
+    double referenceDiameter = 0;
+    BodyId maxBodyId() const { return maxBodyId_; }
+    void updateMaxBodyId(BodyId id) { maxBodyId_ = std::max(maxBodyId_, id); }
+    std::uint64_t restoredOffset() const { return restoredOffset_; }
+
+    // A preserved bond graph still needs a fresh force sample for every motif.
+    void advanceUnchanged(double solverTime, const ReadCm& read)
+    {
+        const double time = observationTime(solverTime);
+        require(sampled_, "missing first observation");
+        for (auto& item : active_)
+            updateLive(item.first, item.second, time-lastTime_, read);
+        lastTime_ = time;
+    }
+
+    void observe(double solverTime, const Motifs& motifs, const std::set<BodyId>& present,
+                 const ReadCm& read, const Emit& emit, bool knownBirths = true)
+    {
+        const double time = observationTime(solverTime);
+        if (!present.empty()) updateMaxBodyId(*present.rbegin());
+        const double dt = sampled_ ? time-lastTime_ : 0;
+        // Linear merge of sorted keys avoids reallocating persistent episodes.
+        auto old = active_.begin();
+        auto now = motifs.begin();
+        while (old != active_.end() || now != motifs.end())
+        {
+            if (now == motifs.end() || (old != active_.end() && old->first < *now))
+            {
+                finish(old->first, old->second, time, present, emit);
+                old = active_.erase(old);
+            }
+            else if (old == active_.end() || *now < old->first)
+            {
+                auto fresh = active_.emplace_hint(old, *now, Episode(time, knownBirths));
+                updateLive(fresh->first, fresh->second, 0, read);
+                ++now;
+            }
+            else
+            {
+                updateLive(old->first, old->second, dt, read);
+                ++old;
+                ++now;
+            }
+        }
+        sampled_ = true;
+        lastTime_ = time;
+    }
+
+    // The caller flushes the raw event log before handing us its byte offset.
+    void dump(double solverTime, const std::string& directory, std::uint64_t bytes) const
+    {
+        require(sampled_ && sameTime(physicalTime(solverTime), lastTime_),
+                "no matching observation for checkpoint");
+        const std::string path = directory + "/checkpoint.dat";
+        const std::string temporary = path + ".tmp";
+        std::ofstream out(temporary.c_str(), std::ios::trunc);
+        require(out.good(), "cannot create " + temporary);
+        out << std::setprecision(17) << "TCC_EVENTS 2\n" << solverTime << ' ' << lastTime_
+            << ' ' << referenceDiameter << ' ' << maxBodyId_ << ' ' << bytes
+            << ' ' << active_.size() << '\n';
+        for (const auto& item : active_)
+        {
+            const Motif& key = item.first;
+            const Episode& e = item.second;
+            out << static_cast<int>(key.kind);
+            for (int i = 0; i < memberCount(key.kind); ++i) out << ' ' << key.ids[i];
+            out << ' ' << e.birth << ' ' << e.knownBirth << ' ' << e.covered << ' '
+                << e.integral << ' ' << e.hasCm << ' ' << e.lastCm << ' ' << e.fullCoverage << '\n';
+        }
+        out << "END\n";
+        out.close();
+        require(out.good(), "cannot write " + temporary);
+        require(std::rename(temporary.c_str(), path.c_str()) == 0, "cannot replace " + path);
+    }
+
+    bool restore(const std::string& directory, double expectedTime,
+                 const std::function<bool(double)>& sameDirectory = {})
+    {
+        const std::string path = directory + "/checkpoint.dat";
+        struct stat fileInfo;
+        if (::stat(path.c_str(), &fileInfo) != 0)
+        {
+            require(errno == ENOENT, "cannot inspect " + path);
+            return false; // Original solver snapshot, with no lifetime state.
+        }
+
+        std::ifstream in(path.c_str());
+        Lifetime saved;
+        std::string tag;
+        int version = 0;
+        double stamp = 0;
+        std::size_t count = 0;
+        in >> tag >> version >> stamp >> saved.lastTime_ >> saved.referenceDiameter >> saved.maxBodyId_
+           >> saved.restoredOffset_ >> count;
+        require(in.good() && tag == "TCC_EVENTS" && version == 2 && std::isfinite(stamp)
+                && std::isfinite(saved.lastTime_)
+                && std::isfinite(expectedTime)
+                && (sameTime(stamp, expectedTime) || (sameDirectory && sameDirectory(stamp)))
+                && std::isfinite(saved.referenceDiameter) && saved.referenceDiameter >= 0
+                && saved.maxBodyId_ >= -1, "invalid header or timestamp in " + path);
+
+        for (std::size_t j = 0; j < count; ++j)
+        {
+            int kind = -1;
+            in >> kind;
+            require(in.good() && kind >= 0 && kind < KIND_COUNT, "invalid motif type in " + path);
+            Motif key = {};
+            key.kind = static_cast<Kind>(kind);
+            for (int i = 0; i < memberCount(key.kind); ++i)
+            {
+                in >> key.ids[i];
+                require(in.good() && key.ids[i] >= 0 && key.ids[i] <= saved.maxBodyId_
+                        && (!i || key.ids[i] > key.ids[i-1]), "invalid member IDs in " + path);
+            }
+            Episode e(0, false);
+            in >> e.birth >> e.knownBirth >> e.covered >> e.integral >> e.hasCm >> e.lastCm
+               >> e.fullCoverage;
+            require(in.good() && std::isfinite(e.birth) && e.birth <= saved.lastTime_ && e.covered >= 0
+                    && std::isfinite(e.covered) && std::isfinite(e.integral) && std::isfinite(e.lastCm),
+                    "invalid episode in " + path);
+            require(saved.active_.emplace(key, e).second, "duplicate active motif in " + path);
+        }
+        in >> tag;
+        require(!in.fail() && tag == "END" && (in >> std::ws).eof(),
+                "truncated or trailing checkpoint data in " + path);
+        saved.sampled_ = true;
+        saved.solverAnchor_ = expectedTime;
+        saved.physicalAnchor_ = saved.lastTime_;
+        *this = std::move(saved);
+        return true;
+    }
+};
+
+// One CSV row per completed in-domain breakup, written on the master rank.
+class EventLog
+{
+    std::ofstream out_;
+    std::string path_;
+    bool dirty_ = false;
+
+    static const std::string& header()
+    {
+        static const std::string h =
+            "motif,member_ids,birth_s,death_s,lifetime_s,CM_mean_mN_per_grain,"
+            "CM_coverage_s,CM_integral_mN_s_per_grain,CM_observed_mean_mN_per_grain\n";
+        return h;
+    }
+
+    static bool fileSize(const std::string& path, std::uint64_t& size)
+    {
+        struct stat info;
+        if (::stat(path.c_str(), &info) == 0)
+        {
+            if (!S_ISREG(info.st_mode))
+                throw std::runtime_error("Expected a regular TCC event file at " + path);
+            size = static_cast<std::uint64_t>(info.st_size);
+            return true;
+        }
+        if (errno == ENOENT) return false;
+        throw std::runtime_error("Cannot inspect " + path + ": " + std::strerror(errno));
+    }
+
+    static void readHeader(std::istream& in, const std::string& path)
+    {
+        std::string line;
+        if (!std::getline(in, line) || in.eof() || line + '\n' != header())
+            throw std::runtime_error("Missing or incompatible TCC event header in " + path);
+    }
+
+    void openOutput(const std::string& path, std::ios_base::openmode mode)
+    {
+        if (out_.is_open()) throw std::logic_error("TCC event file is already open");
+        path_ = path;
+        out_.imbue(std::locale::classic());
+        out_.open(path.c_str(), std::ios::out | std::ios::binary | mode);
+        if (!out_) throw std::runtime_error("Cannot open TCC event file " + path);
+        out_ << std::setprecision(std::numeric_limits<double>::max_digits10);
+    }
+
+    void appendAt(const std::string& path, std::uint64_t saved, std::uint64_t actual)
+    {
+        if (actual > saved && ::truncate(path.c_str(), static_cast<off_t>(saved)) != 0)
+            throw std::runtime_error("Cannot remove the superseded TCC event tail in "
+                                     + path + ": " + std::strerror(errno));
+        openOutput(path, std::ios::app);
+    }
+
+public:
+    void openNew(const std::string& path)
+    {
+        openOutput(path, std::ios::trunc);
+        out_ << header();
+        dirty_ = true;
+        flush();
+    }
+
+    // The byte offset, stored alongside particle restart data, distinguishes
+    // events on opposite sides of a write even if their timestamps coincide.
+    void resume(const std::string& path, std::uint64_t saved)
+    {
+        std::uint64_t actual = 0;
+        if (!fileSize(path, actual))
+        {
+            if (saved == header().size()) { openNew(path); return; }
+            throw std::runtime_error("Restore the TCC event file matching the checkpoint: " + path);
+        }
+        if (saved < header().size() || saved > actual)
+            throw std::runtime_error("TCC event file is shorter than its checkpoint or has an invalid offset: " + path);
+        {
+            std::ifstream in(path.c_str(), std::ios::binary);
+            readHeader(in, path);
+            in.seekg(static_cast<std::streamoff>(saved - 1));
+            if (in.get() != '\n')
+                throw std::runtime_error("TCC checkpoint offset is not a row boundary in " + path);
+        }
+        appendAt(path, saved, actual);
+    }
+
+    // Older solver snapshots carry no event offset. Retain complete rows up
+    // to the restart time if the case already has a chronological event file.
+    void resumeLegacy(const std::string& path, double time)
+    {
+        std::uint64_t actual = 0;
+        if (!fileSize(path, actual)) { openNew(path); return; }
+        std::uint64_t keep = header().size();
+        {
+            std::ifstream in(path.c_str(), std::ios::binary);
+            readHeader(in, path);
+            std::string line;
+            double previous = -std::numeric_limits<double>::infinity();
+            while (std::getline(in, line))
+            {
+                if (in.eof()) break;  // interrupted trailing row
+                std::istringstream row(line);
+                row.imbue(std::locale::classic());
+                std::string field;
+                for (int k = 0; k < 3; ++k)
+                    if (!std::getline(row, field, ',')) break;
+                double death;
+                if (!(row >> death) || row.get() != ',' || !std::isfinite(death) || death < previous)
+                    throw std::runtime_error("Invalid TCC event or nonchronological death time in " + path);
+                if (death > time) break;
+                previous = death;
+                keep = static_cast<std::uint64_t>(in.tellg());
+            }
+            if (in.bad()) throw std::runtime_error("Failed to read TCC events in " + path);
+        }
+        appendAt(path, keep, actual);
+    }
+
+    void append(const LifetimeEvent& e)
+    {
+        out_ << name(e.motif.kind) << ',';
+        for (int i = 0; i < memberCount(e.motif.kind); ++i)
+        {
+            if (i) out_ << ' ';
+            out_ << e.motif.ids[i];
+        }
+        out_ << ',' << e.birth << ',' << e.death << ',' << e.lifetime << ',';
+        if (e.fullCoverage && e.lifetime > 0) out_ << e.integral/e.lifetime;
+        out_ << ',' << e.covered << ',';
+        if (e.covered > 0) out_ << e.integral;
+        out_ << ',';
+        if (e.covered > 0) out_ << e.integral/e.covered;
+        out_ << '\n';
+        if (!out_) throw std::runtime_error("Failed to append to " + path_);
+        dirty_ = true;
+    }
+
+    void flush()
+    {
+        if (!dirty_) return;
+        out_.flush();
+        if (!out_) throw std::runtime_error("Failed to flush " + path_);
+        dirty_ = false;
+    }
+
+    std::uint64_t snapshotOffset()
+    {
+        flush();
+        const std::streamoff offset = out_.tellp();
+        if (offset < 0) throw std::runtime_error("Failed to locate last event row in " + path_);
+        return static_cast<std::uint64_t>(offset);
+    }
+};
+
+} // namespace standardTcc
+
+struct Foam::openHFDIBDEM::TccAnalysis
+{
+    standardTcc::Detector detector;
+    standardTcc::Lifetime lifetime;
+    standardTcc::EventLog events;
+};
 
 using namespace Foam;
 using namespace contactModel;
@@ -130,6 +1035,32 @@ prtcInfoTable_(0),
 stepDEM_(readScalar(HFDIBDEMDict_.lookup("stepDEM"))),
 recordSimulation_(readBool(HFDIBDEMDict_.lookup("recordSimulation")))
 {
+    if (HFDIBDEMDict_.found("recordTccLifetimes"))
+    {
+        recordTccLifetimes_ = readBool(HFDIBDEMDict_.lookup("recordTccLifetimes"));
+    }
+    if (recordTccLifetimes_)
+    {
+        tccAnalysis_.reset(new TccAnalysis);
+    }
+
+    if (recordTccLifetimes_ && HFDIBDEMDict_.found("tccReferenceRegion"))
+    {
+        const dictionary& region = HFDIBDEMDict_.subDict("tccReferenceRegion");
+        tccReferenceMin_ = region.lookup("minBound");
+        tccReferenceMax_ = region.lookup("maxBound");
+        for (int d = 0; d < 3; ++d)
+        {
+            if (!std::isfinite(tccReferenceMin_[d]) || !std::isfinite(tccReferenceMax_[d])
+                || tccReferenceMin_[d] > tccReferenceMax_[d])
+            {
+                FatalIOErrorInFunction(region) << "Invalid tccReferenceRegion bounds"
+                    << exit(FatalIOError);
+            }
+        }
+        tccReferenceBounded_ = true;
+    }
+
     wallMotionInfo::clear();
 
     materialProperties::matProps_insert(
@@ -1049,6 +1980,291 @@ void openHFDIBDEM::writeMovingWallDEMForces
     }
 }
 //---------------------------------------------------------------------------//
+void openHFDIBDEM::assignTccBodyIds()
+{
+    if (!recordTccLifetimes_) return;
+
+    while (tccBodyIds_.size() < static_cast<std::size_t>(immersedBodies_.size()))
+    {
+        if (lastTccBodyId_ == std::numeric_limits<label>::max())
+        {
+            FatalErrorInFunction << "TCC body ID overflow" << exit(FatalError);
+        }
+        tccBodyIds_.push_back(++lastTccBodyId_);
+    }
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::observeInitialTcc()
+{
+    // Called after startup mesh refinement, either at the initial snapshot or
+    // just before the first createBodies(), while the initial positions stand.
+    if (!tccNeedsInitialSample_) return;
+    observeTcc(tccLastTime_, tccLastTime_ == 0);
+    tccNeedsInitialSample_ = false;
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::observeTccRosterChanges()
+{
+    if (!recordTccLifetimes_ || !Pstream::master()) return;
+
+    // Slots only append, and switchActiveOff() permanently retires a slot.
+    // At a CFD boundary, insertion/deactivation precedes the first DEM move.
+    if (immersedBodies_.size() == tccLastSlots_)
+    {
+        label active = 0;
+        forAll(immersedBodies_, i)
+        {
+            if (immersedBodies_[i].getIsActive()) ++active;
+        }
+        if (active == tccLastActive_) return;
+    }
+    observeTcc(tccLastTime_);
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::observeSolvedTcc
+(
+    const double sampleTime,
+    const DynamicList<TccContact>& localContacts
+)
+{
+    // Only the rank that solved a subcontact owns its normal and tangential
+    // components. Gather once to the writer; particle positions are replicated.
+    TccRankContacts contacts(Pstream::nProcs());
+    contacts[Pstream::myProcNo()] = localContacts;
+    if (Pstream::parRun()) Pstream::gatherList(contacts);
+    if (Pstream::master()) observeTcc(sampleTime, true, &contacts);
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::observeTcc
+(
+    const double sampleTime,
+    const bool knownBirths,
+    const TccRankContacts* contacts
+)
+{
+    // The master advances all body geometry, which is then mirrored to every
+    // rank. The DEM neighbor list has a different cutoff than the TCC graph.
+    if (!recordTccLifetimes_ || !Pstream::master()) return;
+
+    try
+    {
+        std::vector<standardTcc::Particle> particles;
+        std::vector<double> diameters;
+        const bool needsReference = tccAnalysis_->lifetime.referenceDiameter == 0;
+        const label previousActive = tccLastActive_;
+        const standardTcc::BodyId previousMaxId = tccAnalysis_->lifetime.maxBodyId();
+        particles.reserve(immersedBodies_.size());
+
+        forAll(immersedBodies_, i)
+        {
+            immersedBody& body = immersedBodies_[i];
+            if (!body.getIsActive()) continue;
+
+            const standardTcc::BodyId id = tccBodyIds_[i];
+            geomModel& geometry = body.getGeomModel();
+            const vector p = geometry.getCoM();
+            particles.push_back({id, {{p.x(), p.y(), p.z()}}});
+
+            if (needsReference)
+            {
+                bool inReference = true;
+                if (tccReferenceBounded_)
+                {
+                    // Match analyze_standard_tcc.py's inclusive BOUND_EPS in metres.
+                    for (int d = 0; d < 3; ++d)
+                    {
+                        if (p[d] < tccReferenceMin_[d] - 1e-12 ||
+                            p[d] > tccReferenceMax_[d] + 1e-12)
+                        {
+                            inReference = false;
+                            break;
+                        }
+                    }
+                }
+                if (!inReference) continue;
+                const double volume = geometry.geometricVolume();
+                if (!(volume > 0) || !std::isfinite(volume))
+                {
+                    throw std::runtime_error("No positive geometric volume for TCC body "
+                        + std::to_string(id));
+                }
+                diameters.push_back(std::cbrt(6.0*volume/constant::mathematical::pi));
+            }
+        }
+
+        // Freeze the scale when a body first occupies the reference region. A
+        // later injection, outlet loss or restart must not change the cutoff.
+        if (!diameters.empty())
+        {
+            std::sort(diameters.begin(), diameters.end());
+            const std::size_t middle = diameters.size()/2;
+            tccAnalysis_->lifetime.referenceDiameter =
+                0.5*(diameters[middle] + diameters[(diameters.size()-1)/2]);
+        }
+
+        const auto byId = [](const standardTcc::Particle& a, const standardTcc::Particle& b)
+        {
+            return a.id < b.id;
+        };
+        if (!std::is_sorted(particles.begin(), particles.end(), byId))
+        {
+            std::sort(particles.begin(), particles.end(), byId);
+        }
+
+        tccLastSlots_ = immersedBodies_.size();
+        tccLastActive_ = static_cast<label>(particles.size());
+        tccLastTime_ = sampleTime;
+        tccAnalysis_->lifetime.updateMaxBodyId(lastTccBodyId_);
+        const auto emit = [this](const standardTcc::LifetimeEvent& event)
+        {
+            tccAnalysis_->events.append(event);
+        };
+        if (tccAnalysis_->lifetime.referenceDiameter == 0)
+        {
+            // No particle has yet occupied the reference region.
+            const auto unavailable = [](const standardTcc::Motif&, double&) { return false; };
+            tccAnalysis_->lifetime.observe(sampleTime, {}, {}, unavailable, emit, knownBirths);
+            return;
+        }
+        const auto& motifs = tccAnalysis_->detector.classify
+        (
+            particles, standardTcc::BOND_CUTOFF_FACTOR*tccAnalysis_->lifetime.referenceDiameter
+        );
+        // A solved step with no resolved contacts has measured zero external
+        // load. At startup and at an instantaneous roster change no contact
+        // solve has occurred for this configuration.
+        std::unique_ptr<standardTcc::CompressionFrame> frame;
+        if (contacts && !motifs.empty())
+        {
+            frame.reset(new standardTcc::CompressionFrame(particles));
+            for (const auto& rankContacts : *contacts)
+            {
+                for (const auto& contact : rankContacts)
+                {
+                    const auto& ids = contact.first();
+                    const vector& force = contact.second();
+                    const standardTcc::Point f = {{force.x(), force.y(), force.z()}};
+                    if (ids.second() == -1) frame->addWall(ids.first(), f);
+                    else frame->addPair(ids.first(), ids.second(), f);
+                }
+            }
+        }
+        const auto readCm = [&frame](const standardTcc::Motif& motif, double& value)
+        {
+            if (!frame) return false;
+            value = frame->compression(motif);
+            return std::isfinite(value);
+        };
+        if (tccAnalysis_->detector.topologyUnchanged())
+        {
+            tccAnalysis_->lifetime.advanceUnchanged(sampleTime, readCm);
+            return;
+        }
+
+        std::set<standardTcc::BodyId> present;
+        for (const auto& p : particles) present.insert(present.end(), p.id);
+        if (needsReference && previousActive >= 4 && knownBirths && sampleTime > 0)
+        {
+            // A nonempty system could have contained motifs before we knew
+            // the length scale. Members first injected now still have a known
+            // birth; sorted member IDs put the newest ID at the end.
+            standardTcc::Motifs preexisting;
+            for (const auto& motif : motifs)
+            {
+                const int n = standardTcc::memberCount(motif.kind);
+                if (n <= previousActive && motif.ids[n-1] <= previousMaxId)
+                    preexisting.insert(motif);
+            }
+            tccAnalysis_->lifetime.observe(sampleTime, preexisting, present, readCm, emit, false);
+        }
+        tccAnalysis_->lifetime.observe(sampleTime, motifs, present, readCm, emit, knownBirths);
+    }
+    catch (const std::exception& e)
+    {
+        FatalErrorInFunction << "TCC at " << sampleTime << " s: "
+            << e.what() << exit(FatalError);
+    }
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::openTccEventLog(const bool startTime0)
+{
+    if (!recordTccLifetimes_ || !Pstream::master()) return;
+    const fileName caseDir(mesh_.time().rootPath()/mesh_.time().globalCaseName());
+    const fileName outputDir(caseDir/"postProcessing");
+    mkDir(outputDir);
+    const fileName path(outputDir/"tccLifetimeEvents.csv");
+    try
+    {
+        if (startTime0) tccAnalysis_->events.openNew(path.c_str());
+        else if (tccRestored_) tccAnalysis_->events.resume(path.c_str(), tccAnalysis_->lifetime.restoredOffset());
+        else tccAnalysis_->events.resumeLegacy(path.c_str(), mesh_.time().value());
+    }
+    catch (const std::exception& e)
+    {
+        FatalErrorInFunction << "Opening " << path << ": " << e.what()
+            << exit(FatalError);
+    }
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::writeTcc(const fileName& snapshotDir)
+{
+    if (!recordTccLifetimes_) return;
+    // Close every rank's body dictionaries/STLs before committing the state
+    // from which a later parallel run may resume.
+    bool bodiesWritten = true;
+    reduce(bodiesWritten, andOp<bool>());
+    if (!Pstream::master()) return;
+
+    const fileName directory(snapshotDir/"tccLifetime");
+    mkDir(directory);
+    try
+    {
+        tccAnalysis_->lifetime.dump(mesh_.time().value(), directory.c_str(), tccAnalysis_->events.snapshotOffset());
+    }
+    catch (const std::exception& e)
+    {
+        FatalErrorInFunction << "Writing " << directory << ": " << e.what()
+            << exit(FatalError);
+    }
+}
+//---------------------------------------------------------------------------//
+void openHFDIBDEM::restoreTcc(const fileName& snapshotDir)
+{
+    if (!recordTccLifetimes_) return;
+
+    if (Pstream::master())
+    {
+        const fileName directory(snapshotDir/"tccLifetime");
+        try
+        {
+            tccRestored_ = tccAnalysis_->lifetime.restore
+            (
+                directory.c_str(), mesh_.time().value(),
+                [this](double stamp)
+                {
+                    return Time::timeName(stamp) == mesh_.time().timeName();
+                }
+            );
+            if (!tccRestored_ && isDir(directory))
+            {
+                throw std::runtime_error("TCC directory exists but its checkpoint is missing");
+            }
+            if (tccAnalysis_->lifetime.maxBodyId() > std::numeric_limits<label>::max())
+            {
+                throw std::runtime_error("Checkpoint TCC ID exceeds the solver label width");
+            }
+            lastTccBodyId_ = static_cast<label>(tccAnalysis_->lifetime.maxBodyId());
+        }
+        catch (const std::exception& e)
+        {
+            FatalErrorInFunction << "Restarting from " << directory << ": "
+                << e.what() << exit(FatalError);
+        }
+    }
+    Pstream::scatter(tccRestored_);
+    Pstream::scatter(lastTccBodyId_);
+}
+//---------------------------------------------------------------------------//
 void openHFDIBDEM::initialize
 (
     volScalarField& body,
@@ -1161,7 +2377,15 @@ void openHFDIBDEM::initialize
             }
         }
 
+        restoreTcc(fileName(recordOutDir_)/runTime);
         restartSimulation(body, refineF, runTime);
+        tccLastSlots_ = tccLastActive_ = immersedBodies_.size();
+        if (recordTccLifetimes_)
+        {
+            // Preserve the source snapshot: writing the newly compacted slots
+            // into it would mix old and new body*.info/STL names.
+            recordFirstTimeStep_ = false;
+        }
     }
     else
     {
@@ -1294,10 +2518,15 @@ void openHFDIBDEM::initialize
     }
 
     verletList_.initialSorting();
+    assignTccBodyIds();
+    tccLastTime_ = mesh_.time().value();
+    tccNeedsInitialSample_ = recordTccLifetimes_ && !tccRestored_;
+    openTccEventLog(startTime0);
 }
 //---------------------------------------------------------------------------//
 void openHFDIBDEM::createBodies(volScalarField& body,volScalarField& refineF,const bool dynamicMesh)
 {
+    observeInitialTcc();
 forAll (immersedBodies_,bodyId)
 {
     if (immersedBodies_[bodyId].getIsActive())
@@ -1728,6 +2957,7 @@ void openHFDIBDEM::collectContactOutput
 //---------------------------------------------------------------------------//
 void openHFDIBDEM::writeBodiesInfo()
 {
+    observeInitialTcc();
     if(!recordSimulation_)
         return;
 
@@ -1780,15 +3010,21 @@ void openHFDIBDEM::writeBodiesInfo()
         (
             outDict, curOutDir, forceDataAvailable
         );
+        if (recordTccLifetimes_)
+        {
+            outDict.set("tccBodyId", tccBodyIds_[bodyId]);
+        }
         outDict.set("particleContacts", particleContacts[bodyId]);
         outDict.set("wallContacts", wallContacts[bodyId]);
         outDict.writeData(ofStream);
     }
 
+    writeTcc(curOutDir);
 }
 //---------------------------------------------------------------------------//
 void openHFDIBDEM::updateDEM(volScalarField& body,volScalarField& refineF)
 {
+    observeTccRosterChanges();
     forceSnapshotTimeIndex_ = -1;
     if (cyclicPlaneInfo::getCyclicPlaneInfo().size() > 0)
     {
@@ -1875,8 +3111,10 @@ void openHFDIBDEM::updateDEM(volScalarField& body,volScalarField& refineF)
         vector::zero
     );
 
+    DynamicList<TccContact> localTccContacts;
     while( pos < 1)
     {
+        localTccContacts.clear();
         bodiesPositionList[Pstream::myProcNo()].clear();
 
         InfoH << DEM_Info << " Start DEM pos: " << pos
@@ -2017,6 +3255,14 @@ void openHFDIBDEM::updateDEM(volScalarField& body,volScalarField& refineF)
                     ));
 
                     sCW->setResolvedContact(resolved);
+                    if (recordTccLifetimes_ && resolved)
+                    {
+                        localTccContacts.append(TccContact
+                        (
+                            Tuple2<label,label>(tccBodyIds_[wallContactIB[wallContactI]], -1),
+                            sCW->getNormalForce() + sCW->getTangentialForce()
+                        ));
+                    }
                     wallContactResolvedList[wallContactI] += resolved;
                     wallcRList[sC] = resolved;
 
@@ -2168,6 +3414,14 @@ void openHFDIBDEM::updateDEM(volScalarField& body,volScalarField& refineF)
 
                     bool resolved(solvePrtContact(mesh_, prtcInfo, *sCI, deltaTime*step));
                     sCI->setResolvedContact(resolved);
+                    if (recordTccLifetimes_ && resolved)
+                    {
+                        localTccContacts.append(TccContact
+                        (
+                            Tuple2<label,label>(tccBodyIds_[cPair.first()], tccBodyIds_[cPair.second()]),
+                            sCI->getNormalForce() + sCI->getTangentialForce()
+                        ));
+                    }
 
                     contactResolved[contactI] += resolved;
                 }
@@ -2293,12 +3547,27 @@ void openHFDIBDEM::updateDEM(volScalarField& body,volScalarField& refineF)
         // InfoH << basic_Info << "Max CoNum = " << maxCoNum << " at body " << bodyId << endl;
 
         pos += step;
+        if (recordTccLifetimes_)
+        {
+            const double sampleTime = mesh_.time().value() - (1.0 - pos)*deltaTime;
+            observeSolvedTcc(sampleTime, localTccContacts);
+        }
 
         if (pos + step + SMALL >= 1)
             step = 1 - pos;
 //OS Time effitiency Testing
         // demItegrationTime_ = DEMIntergrationRun.timeIncrement();
 //OS Time effitiency Testing
+    }
+
+    if (recordTccLifetimes_ && Pstream::master())
+    {
+        try { tccAnalysis_->events.flush(); }
+        catch (const std::exception& e)
+        {
+            FatalErrorInFunction << "Flushing TCC lifetime events: " << e.what()
+                << exit(FatalError);
+        }
     }
 
     setMovingWallsAtFraction(1.0);
@@ -2403,6 +3672,7 @@ void openHFDIBDEM::addRemoveBodies
             }
         }
     }
+    assignTccBodyIds();
 }
 //---------------------------------------------------------------------------//
 void openHFDIBDEM::updateFSCoupling
@@ -2431,6 +3701,8 @@ void openHFDIBDEM::restartSimulation
     fileNameList files(readDir(timePath));
     scalar thrSurf(readScalar(HFDIBDEMDict_.lookup("surfaceThreshold")));
 
+    std::set<label> restoredTccIds;
+    if (recordTccLifetimes_) Foam::sort(files);
     forAll(files,f)
     {
         IOdictionary bodyDict
@@ -2444,7 +3716,26 @@ void openHFDIBDEM::restartSimulation
             )
         );
 
-        word bodyId(std::to_string(readLabel(bodyDict.lookup("bodyId"))));
+        const label snapshotId = readLabel(bodyDict.lookup("bodyId"));
+        word bodyId(std::to_string(snapshotId));
+        if (recordTccLifetimes_)
+        {
+            const bool stored = bodyDict.found("tccBodyId");
+            if (stored != tccRestored_)
+            {
+                FatalIOErrorInFunction(bodyDict)
+                    << "TCC identity metadata and checkpoint do not match for "
+                    << files[f] << exit(FatalIOError);
+            }
+            const label id = stored ? readLabel(bodyDict.lookup("tccBodyId")) : snapshotId;
+            if (id < 0 || (stored && id > lastTccBodyId_) || !restoredTccIds.insert(id).second)
+            {
+                FatalIOErrorInFunction(bodyDict) << "Invalid or duplicate TCC body ID "
+                    << id << exit(FatalIOError);
+            }
+            tccBodyIds_.push_back(id);
+            lastTccBodyId_ = Foam::max(lastTccBodyId_, id);
+        }
         word bodyName(bodyDict.lookup("bodyName"));
         vector Vel(bodyDict.lookup("Vel"));
         scalar omega(readScalar(bodyDict.lookup("omega")));
@@ -2542,6 +3833,7 @@ void openHFDIBDEM::preCalculateCellPoints()
 //---------------------------------------------------------------------------//
 void openHFDIBDEM::writeFirtsTimeBodiesInfo()
 {
+    observeInitialTcc();
     word curOutDir(recordOutDir_ + "/" + mesh_.time().timeName());
     bool checkExistance(false);
     if(!recordSimulation_ || isDir(curOutDir))
@@ -2585,9 +3877,14 @@ void openHFDIBDEM::writeFirtsTimeBodiesInfo()
 
         outDict.writeHeader(ofStream);
         immersedBodies_[bodyId].recordBodyInfo(outDict,curOutDir);
+        if (recordTccLifetimes_)
+        {
+            outDict.set("tccBodyId", tccBodyIds_[bodyId]);
+        }
         outDict.writeData(ofStream);
     }
 
+    writeTcc(curOutDir);
 }
 //---------------------------------------------------------------------------//
 void openHFDIBDEM::setSolverInfo()

@@ -70,6 +70,8 @@ Contributors
 // #include "virtualMesh.H"
 
 #include "verletList.H"
+#include <memory>
+#include <vector>
 //OS Time effitiency Testing
 #include "clockTime.H"
 //OS Time effitiency Testing
@@ -133,6 +135,41 @@ namespace Foam
     bool recordSimulation_;
     bool recordFirstTimeStep_ = false;
     word recordOutDir_;
+
+    // Solver body slots are compacted when restarting from bodiesInfo. Keep a
+    // distinct, persistent particle identity for motif membership.
+    bool recordTccLifetimes_ = false;
+    bool tccReferenceBounded_ = false;
+    vector tccReferenceMin_ = vector::zero;
+    vector tccReferenceMax_ = vector::zero;
+    std::vector<label> tccBodyIds_;
+    label lastTccBodyId_ = -1;
+    bool tccRestored_ = false;
+    bool tccNeedsInitialSample_ = false;
+    double tccLastTime_ = 0;
+    label tccLastSlots_ = 0;
+    label tccLastActive_ = 0;
+    struct TccAnalysis;
+    std::unique_ptr<TccAnalysis> tccAnalysis_;
+
+    // A resolved subcontact's body IDs and total normal+tangential force on
+    // the first body, in N. The second ID is -1 for a wall contact.
+    typedef Tuple2<Tuple2<label, label>, vector> TccContact;
+    typedef List<List<TccContact>> TccRankContacts;
+
+    void assignTccBodyIds();
+    void observeInitialTcc();
+    void observeTccRosterChanges();
+    void observeTcc
+    (
+        double sampleTime,
+        bool knownBirths = true,
+        const TccRankContacts* contacts = nullptr
+    );
+    void observeSolvedTcc(double sampleTime, const DynamicList<TccContact>& localContacts);
+    void openTccEventLog(bool startTime0);
+    void writeTcc(const fileName& snapshotDir);
+    void restoreTcc(const fileName& snapshotDir);
 
     // The force snapshot becomes valid only after a complete DEM update.
     // Initial/restart output must not masquerade as a measured zero load.
